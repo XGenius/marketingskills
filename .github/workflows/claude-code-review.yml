@@ -1,0 +1,188 @@
+name: Code Review Gate
+
+# For every SUBSTANTIAL PR this runs an automated Claude code review and BLOCKS
+# the merge on any Critical/High finding (Medium/Low are advisory). Intended to be
+# a required status check on the default branch alongside the CI gate, so a PR
+# auto-merges only once all required checks are green.
+#
+# Trivial carve-out (see .github/scripts/classify-pr-diff.cjs): docs/markdown/
+# asset-only diffs skip the Claude review (the CI checks still run). Auto-rollback
+# PRs (branch `rollback/*` or label `auto-rollback`) also skip the subjective
+# review so an emergency revert can never be blocked by it.
+#
+# Auth: uses the Max-plan CLAUDE_CODE_OAUTH_TOKEN (kept in sync org-wide), the
+# same token the other XGenius agent workflows use. NOT metered API billing.
+#
+# Runs on every non-draft push to the PR (synchronize) so the head commit you
+# actually merge always carries a fresh "code review" status, which keeps native
+# auto-merge flowing without a manual re-trigger. Drafts are skipped (zero cost
+# until the PR is marked ready).
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  id-token: write # claude-code-action@v1 fetches an OIDC token during setup
+  contents: read
+  pull-requests: write # post the sticky verdict comment
+  issues: write
+
+concurrency:
+  # A new push to the PR supersedes an in-flight review of the stale commit.
+  group: code-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  code-review:
+    name: code review # <-- the required status-check context on the default branch
+    # Skip drafts: zero cost until the PR is marked ready.
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # need base + head reachable to compute the PR diff
+
+      # Hardcoded node (not .nvmrc): the review job only diffs and runs the
+      # reviewer, so it does not depend on the repo's runtime node version, and
+      # many repos have no .nvmrc.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # Decide whether the Claude review runs (substantial) or is skipped
+      # (trivial docs/asset diff, or an auto-rollback PR). Fails closed on error.
+      - name: Classify diff
+        id: classify
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const script = require('./.github/scripts/classify-pr-diff.cjs');
+            await script({ github, context, core });
+
+      # `reason` contains PR-derived filenames, so it is passed via env and quoted
+      # (never interpolated into the command) to avoid shell injection.
+      - name: Review skipped
+        if: steps.classify.outputs.run_review != 'true'
+        env:
+          REASON: ${{ steps.classify.outputs.reason }}
+        run: echo "code review skipped ${REASON}"
+
+      # Materialize the PR diff (merge-base..head) + a name-status file list for
+      # the reviewer. SHAs are GitHub-controlled hex values, passed via env and
+      # quoted, so there is no shell-injection surface.
+      - name: Compute PR diff
+        if: steps.classify.outputs.run_review == 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git diff --no-color "${BASE_SHA}...${HEAD_SHA}" > pr-diff.txt
+          git diff --no-color --name-status "${BASE_SHA}...${HEAD_SHA}" > pr-files.txt
+          echo "Diff: $(wc -l < pr-diff.txt) lines across $(wc -l < pr-files.txt) file(s)."
+
+      # The review itself. Claude reads pr-diff.txt + repo context and writes a
+      # single machine-readable verdict to review-verdict.json. allowedTools is
+      # read-only + Write (no Bash/git) so it cannot commit, push, or comment;
+      # the gate is driven solely by the verdict file in the next step.
+      - name: Claude code review
+        if: steps.classify.outputs.run_review == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          claude_args: |
+            --model claude-opus-4-7
+            --max-turns 80
+            --allowedTools "Read,Glob,Grep,Write"
+          prompt: |
+            You are a senior staff engineer performing a BLOCKING pre-merge code
+            review for the ${{ github.repository }} repository.
+
+            ## What to review
+            The PR diff is in `pr-diff.txt` and the changed-file list is in
+            `pr-files.txt` (both in the repo root). Review ONLY the changes in this
+            diff. Do NOT flag pre-existing issues in untouched code. Use
+            Read/Glob/Grep to open surrounding code and the repository's own
+            standards files (`CLAUDE.md`, `AGENTS.md`, `LOCKED_DECISIONS.md`,
+            `docs/`) whenever context affects your judgment. If the diff is large,
+            prioritize the highest-risk files. Be economical with tool calls:
+            sample what matters and write `review-verdict.json` as soon as you have
+            a confident assessment rather than exhaustively exploring (the review
+            must finish within its turn budget).
+
+            ## Standards to enforce
+            FIRST read this repository's own `CLAUDE.md` / `AGENTS.md` /
+            `LOCKED_DECISIONS.md` if present and enforce the rules written there.
+            In addition, enforce these baseline engineering standards:
+            - Security: no secret committed or exposed in a public bundle; no SQL
+              or command injection; no auth bypass; every multi-tenant data access
+              scoped to the correct tenant; no cross-tenant leak.
+            - Correctness: no concrete bug that will fail in production; error
+              paths handled so data is never silently dropped or duplicated; watch
+              for race conditions and unhandled rejections.
+            - Data and migrations: database migrations must be idempotent
+              (`IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS`); flag destructive or
+              non-idempotent DDL.
+            - Types: no `as any` / `as never` / unjustified type assertion that
+              hides a real defect.
+            - Brand hygiene (advisory unless it breaks something): no em dash or en
+              dash in any user-facing string (UI copy, emails, PDFs, marketing
+              content); prefer a comma, period, colon, or reworded sentence.
+            - Correctness, robustness, and security over shortcuts.
+
+            ## Severity rubric, calibrate carefully
+            - Critical: security vulnerability, secret exposure, auth bypass,
+              cross-tenant data leak, data loss, money/billing miscalculation, or a
+              change that will break production on deploy.
+            - High: a concrete bug that will fail in production, a missing error
+              path that drops or duplicates data, a race condition, a breaking
+              external-contract change handled incorrectly, a non-idempotent or
+              destructive migration, or unsafe type suppression hiding a real
+              defect.
+            - Medium: missing test coverage for new logic, a maintainability or
+              robustness concern, a non-canonical pattern, or a not-yet-user-visible
+              performance issue.
+            - Low: style, naming, comments, em dashes in copy, nits.
+
+            Critical and High are BLOCKING, they stop the merge. Only assign them
+            when you are confident the issue is real and should block deploying
+            this change. When genuinely uncertain whether something is a real
+            defect, use Medium. Do NOT block on speculation. Do not invent issues
+            to look thorough; "no blocking issues" is a valid, common verdict.
+
+            ## Output, THIS IS THE ONLY THING THAT GATES THE MERGE
+            Write a single file `review-verdict.json` in the repository root
+            containing ONLY valid JSON (no markdown, no prose, no code fences) with
+            exactly this shape:
+
+            {
+              "summary": "1-3 sentence overall assessment of the change",
+              "findings": [
+                {
+                  "severity": "Critical | High | Medium | Low",
+                  "title": "short imperative title",
+                  "file": "path/to/file.ext:line (optional)",
+                  "detail": "what is wrong and why it matters",
+                  "recommendation": "concrete fix (optional)"
+                }
+              ]
+            }
+
+            If there are no issues, write {"summary": "...", "findings": []}.
+
+            Do NOT post PR comments, do NOT commit, do NOT push, and do NOT modify
+            any file other than review-verdict.json. Writing that one file is your
+            entire job.
+
+      # Read the verdict, post the sticky comment, and FAIL the check on any
+      # Critical/High finding. Fails closed if the verdict file is missing/invalid.
+      - name: Evaluate verdict & gate
+        if: steps.classify.outputs.run_review == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const script = require('./.github/scripts/code-review-verdict.cjs');
+            await script({ github, context, core });

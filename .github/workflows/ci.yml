@@ -1,0 +1,73 @@
+name: CI
+
+# Build-and-test gate for every PR. This is a PUBLIC Claude-Code skills repo with
+# no npm project, so the gate's job is to (1) run the repo's own skill validator
+# and (2) block any new em/en dash from entering the shipped skill markdown. The
+# dash check is diff-scoped (only files this PR added or modified), so it never
+# fails on pre-existing prose elsewhere in the repo.
+#
+# The job name "build and test" is the required status-check context on the
+# default branch, alongside "code review" from claude-code-review.yml.
+#
+# Drafts are skipped (zero cost until the PR is marked ready).
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to the PR supersedes an in-flight run of the stale commit.
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: build and test # <-- the required status-check context on the default branch
+    # Skip drafts: zero cost until the PR is marked ready.
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the diff-scoped dash step needs base + head reachable
+
+      # Node is needed only to run the dash checker (scripts/check-no-dashes.mjs).
+      # No cache key: this repo has no package-lock.json, and cache: 'npm' errors
+      # without a lockfile.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # The repo's own skill-spec validator. Verified to pass on current content
+      # under GNU coreutils (ubuntu-latest); it parses every skill's frontmatter
+      # and fails closed on a missing name/description or a name/directory
+      # mismatch. (It only fails locally on macOS due to BSD head's lack of
+      # negative line counts; on the Linux runner it runs clean.)
+      - name: Validate skills
+        run: bash validate-skills.sh
+
+      # Block any NEW em dash (U+2014) or en dash (U+2013) introduced by this PR
+      # in shipped source/markdown. Diff-scoped: only files added/modified in this
+      # PR are checked, so pre-existing prose elsewhere never trips the gate. This
+      # is the primary value on a public marketing repo where the skill .md files
+      # are the product.
+      #
+      # The checker itself (scripts/check-no-dashes.mjs) is excluded from the file
+      # list: it necessarily contains the literal em/en dash characters as the
+      # needle constants it searches for, so feeding it to itself is a false
+      # positive by construction. The checker is copied verbatim; the exclusion
+      # lives here in the glue, exactly as a secret/lint scanner skips its own
+      # ruleset file.
+      - name: Check new em/en dashes (diff-scoped)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          mapfile -t FILES < <(git diff --no-color --name-only --diff-filter=ACM "${BASE_SHA}...${HEAD_SHA}" | grep -E '[.](ts|tsx|js|jsx|mjs|cjs|html|css|md|mdx)$' | grep -v -x 'scripts/check-no-dashes.mjs' || true)
+          if [ ${#FILES[@]} -eq 0 ]; then echo "no source files changed; skipping dash check"; exit 0; fi
+          node scripts/check-no-dashes.mjs "${FILES[@]}"
